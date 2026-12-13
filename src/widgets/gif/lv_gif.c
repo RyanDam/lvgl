@@ -47,6 +47,7 @@ static void lv_gif_constructor(const lv_obj_class_t * class_p, lv_obj_t * obj);
 static void lv_gif_destructor(const lv_obj_class_t * class_p, lv_obj_t * obj);
 static void gif_draw_raw_cb(GIFDRAW * pDraw);
 static void gif_previous_close(lv_gif_t * gifobj);
+static void gif_canvas_fill_bg(lv_gif_t * gifobj);
 static void gif_initialize(lv_gif_t * gifobj);
 static void gif_disposal_last_frame(GIFIMAGE * gif, lv_draw_buf_t * draw_buf);
 static void gif_next_frame_task_cb(lv_timer_t * t);
@@ -321,18 +322,18 @@ static inline void gif_blend_to_rgb565(GIFDRAW * pDraw, lv_draw_buf_t * draw_buf
             }
         }
         else {
-            /* Disposal 0,1,3: Replace transparent pixels with background color to maintain position
-             * The gif_disposal_last_frame function handles the actual background clearing
-            */
-            uint16_t bg_color = pal[pDraw->ucBackground];
+            /* Disposal 0,1,3: transparent pixels keep the canvas content
+             * (GIF spec) - diff-optimised gifs encode unchanged pixels this
+             * way and rely on the previous composite showing through. The
+             * canvas starts filled with the background colour
+             * (gif_canvas_fill_bg), so full-frame transparency still shows
+             * the background. */
             while(src < end) {
                 pixel = *src++;
-                if(pixel == pDraw->ucTransparent) {
-                    *dst++ = bg_color;
+                if(pixel != pDraw->ucTransparent) {
+                    *dst = pal[pixel];
                 }
-                else {
-                    *dst++ = pal[pixel];
-                }
+                dst++;
             }
         }
     }
@@ -371,18 +372,11 @@ static inline void gif_blend_to_rgb888(GIFDRAW * pDraw, lv_draw_buf_t * draw_buf
             }
         }
         else {
-            /* Disposal 0,1,3: Replace transparent pixels with background color to maintain position */
-            uint8_t bg_r = pal[(pDraw->ucBackground * 3) + 2];
-            uint8_t bg_g = pal[(pDraw->ucBackground * 3) + 1];
-            uint8_t bg_b = pal[(pDraw->ucBackground * 3) + 0];
+            /* Disposal 0,1,3: transparent pixels keep the canvas content
+             * (GIF spec) - see gif_blend_to_rgb565. */
             while(src < end) {
                 pixel = *src++;
-                if(pixel == pDraw->ucTransparent) {
-                    dst[0] = bg_r;
-                    dst[1] = bg_g;
-                    dst[2] = bg_b;
-                }
-                else {
+                if(pixel != pDraw->ucTransparent) {
                     dst[0] = pal[(pixel * 3) + 2];
                     dst[1] = pal[(pixel * 3) + 1];
                     dst[2] = pal[(pixel * 3) + 0];
@@ -432,7 +426,8 @@ static inline void gif_blend_to_argb8888(GIFDRAW * pDraw, lv_draw_buf_t * draw_b
             }
         }
         else {
-            /* Disposal 0,1,3: Transparent pixels get alpha=0, opaque pixels get alpha=255 */
+            /* Disposal 0,1,3: transparent pixels keep the canvas content
+             * (GIF spec) - see gif_blend_to_rgb565. */
             while(src < end) {
                 pixel = *src++;
                 if(pixel != pDraw->ucTransparent) {
@@ -440,9 +435,6 @@ static inline void gif_blend_to_argb8888(GIFDRAW * pDraw, lv_draw_buf_t * draw_b
                     dst[1] = pal[(pixel * 3) + 1];
                     dst[2] = pal[(pixel * 3) + 0];
                     dst[3] = 0xFF;
-                }
-                else {
-                    dst[3] = 0x00;
                 }
                 dst += 4;
             }
@@ -507,6 +499,58 @@ static void gif_previous_close(lv_gif_t * gifobj)
     LV_PROFILER_DECODER_END;
 }
 
+/* The canvas starts filled with the GIF's background colour: the blend
+ * callbacks never write transparent pixels (GIF spec - they keep whatever
+ * the canvas holds), so this fill is what transparency shows until an
+ * opaque write lands, and a partial first frame cannot expose uninitialised
+ * memory. The background index refers to the global colour table. */
+static void gif_canvas_fill_bg(lv_gif_t * gifobj)
+{
+    GIFIMAGE * gif = &gifobj->gif;
+    lv_draw_buf_t * buf = gifobj->draw_buf;
+    const uint8_t * pal = (const uint8_t *)gif->pPalette;
+    uint32_t bg = gif->ucBackground;
+    uint32_t x, y;
+
+    switch(gifobj->color_format) {
+        case LV_COLOR_FORMAT_RGB565:
+        case LV_COLOR_FORMAT_RGB565_SWAPPED: {
+            uint16_t color = ((const uint16_t *)pal)[bg];
+            uint16_t * d = (uint16_t *)buf->data;
+            uint32_t n = buf->header.stride / 2 * buf->header.h;
+            for(x = 0; x < n; x++) d[x] = color;
+            break;
+        }
+        case LV_COLOR_FORMAT_RGB888:
+            for(y = 0; y < buf->header.h; y++) {
+                uint8_t * d = (uint8_t *)buf->data + y * buf->header.stride;
+                for(x = 0; x < buf->header.w * 3; x += 3) {
+                    d[x + 0] = pal[(bg * 3) + 2];
+                    d[x + 1] = pal[(bg * 3) + 1];
+                    d[x + 2] = pal[(bg * 3) + 0];
+                }
+            }
+            break;
+        case LV_COLOR_FORMAT_XRGB8888:
+        case LV_COLOR_FORMAT_ARGB8888:
+            for(y = 0; y < buf->header.h; y++) {
+                uint8_t * d = (uint8_t *)buf->data + y * buf->header.stride;
+                for(x = 0; x < buf->header.w * 4; x += 4) {
+                    d[x + 0] = pal[(bg * 3) + 2];
+                    d[x + 1] = pal[(bg * 3) + 1];
+                    d[x + 2] = pal[(bg * 3) + 0];
+                    d[x + 3] = 0xFF;
+                }
+            }
+            break;
+        default:
+            break;
+    }
+
+    /* The panel's DMA reads PSRAM, not the CPU cache: publish the fill. */
+    lv_draw_buf_flush_cache(buf, NULL);
+}
+
 static void gif_initialize(lv_gif_t * gifobj)
 {
     LV_PROFILER_DECODER_BEGIN;
@@ -562,6 +606,8 @@ static void gif_initialize(lv_gif_t * gifobj)
         LV_PROFILER_DECODER_END;
         return;
     }
+
+    gif_canvas_fill_bg(gifobj);
 
     lv_image_set_src((lv_obj_t *) gifobj, gifobj->draw_buf);
 
